@@ -3,27 +3,19 @@ from gym.spaces import Discrete, Box
 import time
 import numpy as np
 import os, sys
-import pathlib
-
-# traci import error prevention
-if "SUMO_HOME" in os.environ:
-    tools = os.path.join(os.environ["SUMO_HOME"], "tools")
-    sys.path.append(tools)
-
-else:
-    sys.exit("Please declare environment variable 'SUMO_HOME'")
-
 import traci
 import traci.constants as tc
-
+from traci.exceptions import TraCIException
+import pathlib
+import csv
 
 # defines env
 class SumoEnv(Env):
     def __init__(self, gui):
         # defining misc variables
         self.step_length = 0.1
-        self.rl_counter = 2
-        self.rl_id = "rl"
+        self.rl_counter = 1
+        self.rl_id = "rl_1"
         self.speed_limit = 0
         self.network_length = 0
         self.merge_counter = 0
@@ -32,11 +24,12 @@ class SumoEnv(Env):
         self.timeout = False
         self.merged = False
         self.crash = False
+        self.triggered = False
 
         # setting vehicle observation variables and initalising state
         self.leading_obs = 2
         self.trailing_obs = 2
-        self.other_obs = 5
+        self.other_obs = 6
         self.num_observations = 2 * (self.leading_obs + self.trailing_obs) + self.other_obs
         self.state = [0] * self.num_observations
 
@@ -48,7 +41,14 @@ class SumoEnv(Env):
         self.action_space = Discrete(self.num_acc_actions + 1)
         self.observation_space = Box(low=-1, high=3, shape=(self.num_observations,), dtype=np.float32)
 
-        # define traci start commands
+        # start the SUMO simulation
+        if "SUMO_HOME" in os.environ:
+            tools = os.path.join(os.environ["SUMO_HOME"], "tools")
+            sys.path.append(tools)
+
+        else:
+            sys.exit("Please declare environment variable 'SUMO_HOME'")
+
         if gui == True:
             self.sumoBinary = r"C:\Program Files (x86)\Eclipse\Sumo\bin\sumo-gui.exe"
         else:
@@ -56,51 +56,45 @@ class SumoEnv(Env):
 
         self.path = os.path.join(pathlib.Path(__file__).parent.resolve(), "training_sim.sumocfg")
 
-        # sumo start cmd. Sets step length, checks collisions at junctions
-        self.sumoCmd = [self.sumoBinary, "-c", self.path, "--step-length", f"{self.step_length}", "--collision.check-junctions"]
+        # sumo start cmd. Sets step length, checks only real collisions
+        self.sumoCmd = [self.sumoBinary, "-c", self.path, "--step-length", f"{self.step_length}", "--collision.check-junctions", "--lateral-resolution", "1.6", "--collision.mingap-factor", "0", "--random"]
+        self.loadCmd = self.sumoCmd[1:]
 
 
+    # this is how a step is taken
     def step(self, action):
-
+        info = {}
         done = False
 
         # apply the actions and move a step forward
         self.apply_action(action, self.rl_id)
         traci.simulationStep()
 
-        try:
-            # check for collision, merge or timeout here
-            if traci.simulation.getCollisions():
-                self.crash = True
+        # check for collision, merge or timeout here
+        if traci.simulation.getCollisions():
+            self.crash = True
+            info = {"is_success": False}
 
-            if traci.simulation.getTime() > 150:
-                self.timeout = True
+        if traci.simulation.getTime() > 150:
+            self.timeout = True
+            info = {"is_success": True}
 
-            if not self.crash and not self.timeout:
-                # if merged change color of vehicle
-                if traci.vehicle.getLaneID(self.rl_id) == "merging_1" or traci.vehicle.getLaneID(self.rl_id) == "outgoing_0":
-                    self.merged = True
-                    traci.vehicle.setColor(self.rl_id, (255,255,255))     
-            
-            # if some conditions are met set done to True. Otherwise done remains false.
-            if self.crash or self.merged or self.timeout:
-                done = True
-            
-            # gets the new state
-            self.state = self.get_state(self.rl_id, crash=self.crash)
-
-            # calculates the reward
-            reward = self.get_reward(self.rl_id, crash=self.crash, merged=self.merged)
-
-            info = {}
+        if not self.crash and not self.timeout:
+            if traci.vehicle.getLaneID(self.rl_id) in ["merging_1", "outgoing_0", "outgoing_1"]:
+                self.merged = True
+                traci.vehicle.setColor(self.rl_id, (255,255,255))     
+                info = {"is_success": True}
         
-        # error handling
-        except traci.TraCIException:
+        # if some conditions are met set done to True. Otherwise done remains false.
+        if self.crash or self.merged or self.timeout:
             done = True
-            info = {}
-            reward = 0
-            self.state = [0] * self.num_observations
+        
+        # gets the new state
+        self.state = self.get_state(self.rl_id, crash=self.crash)
 
+        # calculates the new reward
+        reward = self.get_reward(self.rl_id, crash=self.crash, merged=self.merged)
+    
         return self.state, reward, done, info
 
 
@@ -108,37 +102,36 @@ class SumoEnv(Env):
 
         if self.crash or self.timeout:
             # reset for crash or sim timeout
-            traci.load(["-c", self.path, "--step-length", f"{self.step_length}"])
-            traci.simulationStep()
-            self.rl_counter = 2
-            self.rl_id = "rl"
+            traci.load(self.loadCmd)
+
+            self.rl_counter = 1
+            self.rl_id = "rl_1"
+            self.release_rl()
 
         elif self.merged:
-            # return contorl of ego to sim
+            # return contorl to sim
             traci.vehicle.setSpeedMode(self.rl_id, 31)
             traci.vehicle.setLaneChangeMode(self.rl_id, 1621)
             traci.vehicle.setSpeed(self.rl_id, -1)
 
-            # releases a new ego vehicle and sets appropriate speed and lane change modes
+            # releases a new vehicle and sets appropriate speed and lane change modes
             self.release_rl()
 
         else:
-            # initial run setup
+            # initial run setup, starts sim, gets speed limit, resets rl_id, gets network length, changes settings for first RL vehicle
             try:
                 traci.start(self.sumoCmd)
-            except traci.TraCIException:
+            except TraCIException:
                 traci.close()
                 time.sleep(10)
                 traci.start(self.sumoCmd)
 
-            self.rl_id = "rl"
+            self.rl_counter = 1
+            self.release_rl()
+            self.rl_id = "rl_1"
             self.speed_limit = max(
             traci.lane.getMaxSpeed(lane) for lane in ["on-ramp_0", "incoming_0", "merging_0", "outgoing_0"]
             )
-
-            traci.simulationStep()
-            traci.vehicle.setSpeedMode(self.rl_id, 32)
-            traci.vehicle.setLaneChangeMode(self.rl_id, 0)
 
             self.network_length = sum(
                 traci.lane.getLength(lane) for lane in ["on-ramp_0", "incoming_0", "merging_0", "outgoing_0"]
@@ -147,6 +140,7 @@ class SumoEnv(Env):
         self.crash = False
         self.merged = False
         self.timeout = False
+        self.triggered = False
 
         self.state = self.get_state(self.rl_id, crash=self.crash)
         
@@ -155,16 +149,15 @@ class SumoEnv(Env):
 # primary functions
 
     def apply_action(self, action, rl_id):
-        # mapping from actions to traci commands, for further details see README.md
         if action < self.num_acc_actions:
             traci.vehicle.setAcceleration(rl_id, action/2 - 3, self.step_length)
         else:
-            if traci.vehicle.getRoadID(rl_id) == "merging":
-                traci.vehicle.changeLane(rl_id, 1, 10)
+            if traci.vehicle.getRoadID(rl_id) == "merging" and traci.vehicle.getPosition(rl_id)[0] < 240 and self.triggered == False:
+                traci.vehicle.changeSublane(rl_id, 3.2)
+                self.triggered = True
 
 
     def get_state(self, rl_id, **kwargs):
-        # returns the state, for further details see README.md
         observation = [0] * self.num_observations
         total_observed = self.leading_obs + self.trailing_obs
 
@@ -172,7 +165,7 @@ class SumoEnv(Env):
             return observation
 
         ego_speed = traci.vehicle.getSpeed(rl_id)
-        merge_dist = (250 - traci.vehicle.getPosition(rl_id)[0])/self.network_length
+        merge_dist = (250 - traci.vehicle.getPosition(rl_id)[0])
         current_lane = traci.vehicle.getLaneIndex(rl_id)
         edge = traci.vehicle.getRoadID(rl_id)
         
@@ -212,6 +205,7 @@ class SumoEnv(Env):
         observation[total_observed * 2 + 2] = merge_dist/self.network_length
         observation[total_observed * 2 + 3] = num_lanes
         observation[total_observed * 2 + 4] = blocker_speed/self.speed_limit
+        observation[total_observed * 2 + 5] = traci.vehicle.getLateralLanePosition(rl_id)/3.2
         
         self.state = observation
 
@@ -222,38 +216,50 @@ class SumoEnv(Env):
 
         # if a crash has occurred return or on on-ramp
         if kwargs["crash"]:
-            return -5
+            return -20
 
         ego_speed = traci.vehicle.getSpeed(rl_id)
 
-        # punishment for breaking speed limit
-        if ego_speed > self.speed_limit:
-            return -1
-        
-        # seperated for easy adjustment
         if not kwargs["merged"]:
             return 0
 
         # set default head and tailways 
+
         tailway = traci.vehicle.getPosition(rl_id)[0]
         headway = (400 - traci.vehicle.getPosition(rl_id)[0])
-        normalising_length = self.network_length
-        
+
+        leader_speed = ego_speed
+        trailing_speed = ego_speed
+
+        normalising_gap = traci.lane.getLength("incoming_0") + traci.lane.getLength("merging_0") + traci.lane.getLength("outgoing_0")
+        normalising_dis_from_centre = normalising_gap/2
+    
         trailing = traci.vehicle.getFollower(rl_id)
         if trailing not in [None, ('',-1), ()]:
             tailway = trailing[1] + traci.vehicle.getMinGap(trailing[0])
+            trailing_speed = traci.vehicle.getSpeed(trailing[0])
 
         leading = traci.vehicle.getLeader(rl_id) 
         if leading not in [None, ('',-1), ()]:
             headway = leading[1] + traci.vehicle.getMinGap(rl_id)
+            leader_speed = traci.vehicle.getSpeed(leading[0])
         
+        gap = headway + tailway + traci.vehicle.getLength(rl_id)
+        dis_from_centre = abs(headway - tailway)
+
+        leader_speed_dif = min(leader_speed - ego_speed, 0)
+        trailing_speed_dif = min(ego_speed - trailing_speed, 0)
+        
+        if headway > 20 and tailway > 20:
+            dis_from_centre = 0
+            ego_speed = 1.3 * ego_speed
+
         # weights 
-        w1, w2, w3 = 1/self.speed_limit, 1/normalising_length, 0.5/normalising_length
+        w1, w2, w3, w4 = 1/self.speed_limit, 8/normalising_gap, 10/normalising_dis_from_centre, 2.5/self.speed_limit
 
-        # general form of merged reward function
-        ego = w1 * ego_speed
-        oth = w2 * headway + w3 * tailway
-
+        # general form of usual reward function
+        ego = w1 * ego_speed + w4 * leader_speed_dif
+        oth = w2 * gap - w3 * dis_from_centre + w4 * trailing_speed_dif
         svo = np.radians(45) # svo value in radians
 
         reward = ego * np.cos(svo) + oth * np.sin(svo)
@@ -264,12 +270,12 @@ class SumoEnv(Env):
 # helper functions
     def release_rl(self):
         
-        # release a new vehicles, sim steps forward, set rl_id variable
+        # release a new vehicles, two steps forward, set rl_id variable
         traci.vehicle.add(vehID=f"rl_{self.rl_counter}",routeID="r_0", departPos=0, departLane="free", departSpeed=13, typeID="rl")
         self.rl_id = f"rl_{self.rl_counter}"
         traci.simulationStep()
 
-        # change rl vehicle atts
+        # change rl vehicle characteristics and get the first state
         traci.vehicle.setSpeedMode(self.rl_id, 32)
         traci.vehicle.setLaneChangeMode(self.rl_id, 0)
 
@@ -277,7 +283,6 @@ class SumoEnv(Env):
         self.rl_counter += 1
     
     def add_trailing_vehicles(self, start_id, num_followers, speed_limit, network_length, merged):
-        # get observations for trailing vehicles
         vehicles = []
         if traci.vehicle.getRoadID(start_id) == "on-ramp":
             return vehicles
@@ -285,6 +290,7 @@ class SumoEnv(Env):
         for _ in range(num_followers):
             vehicle_data = {}
 
+            # if the vehicle being checked is not in the merging lane
             if merged == True or "f" in start_id:
                 trailing = traci.vehicle.getFollower(start_id)
                 if trailing in [None, ('',-1), ()]:
@@ -312,8 +318,6 @@ class SumoEnv(Env):
         return vehicles
 
     def add_leading_vehicles(self, start_id, num_leaders, speed_limit, network_length, merged):
-        # get observations for leading vehicles
-        
         vehicles = []
         if traci.vehicle.getRoadID(start_id) == "on-ramp":
             return vehicles
